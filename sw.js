@@ -1,4 +1,4 @@
-const CACHE = 'medtrack-v3';
+const CACHE = 'medtrack-v4';
 const ASSETS = [
   '/medtrack/',
   '/medtrack/index.html',
@@ -21,8 +21,10 @@ self.addEventListener('activate', e => {
 
 // Network-first: always try network, fall back to cache if offline
 self.addEventListener('fetch', e => {
+  // Own files: always revalidate with the server (skip the browser's 10-minute HTTP cache)
+  const sameOrigin = new URL(e.request.url).origin === self.location.origin;
   e.respondWith(
-    fetch(e.request)
+    fetch(e.request, sameOrigin ? { cache: 'no-cache' } : undefined)
       .then(res => {
         const clone = res.clone();
         caches.open(CACHE).then(c => c.put(e.request, clone));
