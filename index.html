@@ -88,6 +88,16 @@
     .hist-dose.taken{background:var(--green-dim);color:var(--green);border:1px solid rgba(62,207,142,0.2);}
     .hist-dose.missed{background:var(--red-dim);color:var(--red);border:1px solid rgba(244,100,95,0.2);}
     .hist-empty{text-align:center;padding:40px 20px;font-size:13px;color:var(--text3);}
+    .hist-sub{font-size:10px;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:0.6px;margin:10px 0 5px;}
+    .mini-strip{display:flex;align-items:center;gap:8px;margin-bottom:4px;}
+    .mini-label{font-size:12px;color:var(--text2);min-width:56px;max-width:90px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+    .mini-dots{display:flex;flex-wrap:wrap;gap:3px;flex:1;}
+    .mini-dot{width:8px;height:8px;border-radius:50%;}
+    .mini-dot.u{background:var(--red);}
+    .mini-dot.r{background:var(--green);opacity:0.75;}
+    .mini-count{font-size:11px;font-family:'DM Mono',monospace;color:var(--text3);}
+    .hist-event{font-size:11px;color:var(--text3);line-height:1.6;}
+    .hist-event b{font-family:'DM Mono',monospace;font-weight:500;color:var(--text2);}
 
     /* FAB */
     .fab{position:fixed;bottom:calc(24px + var(--safe-bottom));left:50%;transform:translateX(-50%);background:var(--blue);color:#fff;border:none;border-radius:28px;padding:16px 28px;font-size:15px;font-weight:600;font-family:'DM Sans',sans-serif;cursor:pointer;display:flex;align-items:center;gap:8px;box-shadow:0 8px 32px rgba(79,156,249,0.35);z-index:20;width:calc(100% - 48px);max-width:382px;justify-content:center;letter-spacing:-0.2px;transition:transform 0.15s cubic-bezier(0.34,1.56,0.64,1),box-shadow 0.15s;}
@@ -283,6 +293,13 @@
       </div>
       <button class="toggle-switch" id="edit-strip-renew" onclick="toggleStripRenew()"></button>
     </div>
+    <div class="pack-toggle-row" style="margin-top:8px;margin-bottom:0">
+      <div>
+        <span class="pack-toggle-label">Pin to top</span>
+        <div style="font-size:11px;color:var(--text3);margin-top:2px">Always shown first</div>
+      </div>
+      <button class="toggle-switch" id="edit-strip-pin" onclick="toggleStripPin()"></button>
+    </div>
     <div class="mini-modal-row">
       <button class="mini-btn cancel" onclick="closeEditStrip()">Cancel</button>
       <button class="mini-btn confirm" onclick="saveEditStrip()">Save</button>
@@ -296,33 +313,47 @@
   const LOG_KEY  = 'medtrack_log_v2';
   const HIST_KEY = 'medtrack_hist_v1';
   const SNAP_KEY = 'medtrack_snap_v1';
-  const HIST_DAYS = 7;
+  const HIST_DAYS = 30;
   let meds = [], todayLog = {}, history = {}, doseCount = 1, currentTab = 'today';
-  let daySnapshot = null;   // morning snapshot of pack state, for reset
+  let daySnapshot = null;   // morning snapshot of pack state, for reset + history
+  let todayEvents = [];     // manual changes today: [{ts, med, text}]
+  let loadedDay = null;     // the day this session's data belongs to
   let packEnabled = false;
   // transient UI state
   let pendingDose = null;   // {medId, idx} awaiting strip pick
   let editStripCtx = null;  // {medId, stripId}
   let editStripRenew = false;
+  let editStripPin = false;
   let confirmAction = null; // callback
 
   function todayStr() { return new Date().toLocaleDateString('en-CA'); }
 
   function load() {
     try { meds = JSON.parse(localStorage.getItem(MEDS_KEY) || '[]'); } catch { meds = []; }
+    // Load history BEFORE archiving yesterday, so archiving adds to it instead of overwriting it
+    try { history = JSON.parse(localStorage.getItem(HIST_KEY) || '{}'); } catch { history = {}; }
     let isNewDay = false;
     try {
       const s = JSON.parse(localStorage.getItem(LOG_KEY) || '{}');
       if (s.date === todayStr()) {
         todayLog = s.log || {};
+        todayEvents = s.events || [];
       } else {
-        // Archive yesterday before resetting
-        if (s.date && s.log) archiveDay(s.date, s.log);
+        // Archive the previous day (doses + manual changes + that morning's packs) before resetting
+        if (s.date && s.log) {
+          let snapPacks = null;
+          try {
+            const oldSnap = JSON.parse(localStorage.getItem(SNAP_KEY) || 'null');
+            if (oldSnap && oldSnap.date === s.date) snapPacks = oldSnap.packs;
+          } catch {}
+          archiveDay(s.date, s.log, s.events || [], snapPacks);
+        }
         todayLog = {};
+        todayEvents = [];
         isNewDay = true;
       }
-    } catch { todayLog = {}; isNewDay = true; }
-    try { history = JSON.parse(localStorage.getItem(HIST_KEY) || '{}'); } catch { history = {}; }
+    } catch { todayLog = {}; todayEvents = []; isNewDay = true; }
+    loadedDay = todayStr();
 
     // Daily pack snapshot: capture pack state at the first load of each day
     try {
@@ -351,8 +382,8 @@
     localStorage.setItem(SNAP_KEY, JSON.stringify({ date: todayStr(), packs: daySnapshot }));
   }
 
-  function archiveDay(dateStr, log) {
-    history[dateStr] = log;
+  function archiveDay(dateStr, log, events, snap) {
+    history[dateStr] = { v: 2, log, events: events || [], snap: snap || null };
     // Keep only last HIST_DAYS days
     const keys = Object.keys(history).sort().reverse().slice(0, HIST_DAYS);
     const pruned = {};
@@ -363,8 +394,23 @@
 
   function save() {
     localStorage.setItem(MEDS_KEY, JSON.stringify(meds));
-    localStorage.setItem(LOG_KEY, JSON.stringify({ date: todayStr(), log: todayLog }));
+    localStorage.setItem(LOG_KEY, JSON.stringify({ date: loadedDay || todayStr(), log: todayLog, events: todayEvents }));
   }
+
+  // Record a manual change for the history. Repeated inventory taps within 2 min merge into one line.
+  function logEvent(medId, text, kind) {
+    const now = new Date().toISOString();
+    const last = todayEvents[todayEvents.length - 1];
+    if (kind && last && last.kind === kind && last.med === medId && (Date.now() - new Date(last.ts).getTime()) < 120000) {
+      last.text = text; last.ts = now; return;
+    }
+    todayEvents.push({ ts: now, med: medId, text, kind: kind || null });
+  }
+
+  // New day while the app stayed open in the background → reload so the day rolls over cleanly
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && loadedDay && loadedDay !== todayStr()) location.reload();
+  });
 
   function fmtTime(iso) {
     const d = new Date(iso);
@@ -406,10 +452,12 @@
       const entry = todayLog[k];
       const stripId = (typeof entry === 'object') ? entry.strip : null;
       openConfirm('Undo dose?', stripId ? 'The pill will be returned to the strip.' : 'This dose will be un-marked.', () => {
+        let returnedTo = null;
         if (stripId && med && med.pack) {
           const strip = med.pack.strips.find(s => s.id === stripId);
-          if (strip && strip.used > 0) strip.used--;
+          if (strip && strip.used > 0) { strip.used--; returnedTo = strip.label; }
         }
+        logEvent(medId, `Undid ${fmtTime(doseTsOf(entry))} dose` + (returnedTo ? ` (pill returned to "${returnedTo}")` : ''));
         delete todayLog[k];
         save(); renderToday();
       });
@@ -439,19 +487,24 @@
       const strip = med.pack.strips.find(s => s.id === stripId);
       if (strip) {
         strip.used++;
+        Object.assign(todayLog[k], { label: strip.label, pos: strip.used, size: med.pack.size });
         // Strip finished?
         if (strip.used >= med.pack.size) {
           med.pack.onHand = Math.max(0, med.pack.onHand - 1);
           const stillPending = dosesPendingToday(med);
           const label = strip.label;
           const renew = !!strip.autoRenew;
-          // remove the finished strip
-          med.pack.strips = med.pack.strips.filter(s => s.id !== stripId);
+          const pinned = !!strip.pinned;
           // auto-renew strips always reopen (if stock remains); otherwise only reopen if a dose is still pending today
           const shouldReopen = med.pack.onHand > 0 && (renew || stillPending > 0);
+          // replace the finished strip IN PLACE (keeps its position), or remove it
+          const pos = med.pack.strips.findIndex(s => s.id === stripId);
           if (shouldReopen) {
-            med.pack.strips.push({ id: 'strip_' + Date.now(), label, used: 0, autoRenew: renew });
+            med.pack.strips.splice(pos, 1, { id: 'strip_' + Date.now(), label, used: 0, autoRenew: renew, pinned });
+          } else {
+            med.pack.strips.splice(pos, 1);
           }
+          logEvent(medId, `Strip "${label}" finished` + (shouldReopen ? ' — new strip opened' : ''));
         }
       }
     }
@@ -491,6 +544,8 @@
       : "This clears today's doses.";
     openConfirm("Reset today?", msg, () => {
       todayLog = {};
+      todayEvents = [];
+      logEvent(null, 'Day reset to morning state');
       // Restore each med's pack from the morning snapshot
       if (daySnapshot) {
         meds.forEach(m => {
@@ -594,9 +649,14 @@
   }
 
   // ── STRIP RENDERING ────────────────────────────────────────────────────
+  // Pinned strips first, otherwise keep their saved order
+  function orderedStrips(strips) {
+    return [...strips.filter(s => s.pinned), ...strips.filter(s => !s.pinned)];
+  }
+
   function renderStrips(med) {
     const pending = dosesPendingToday(med);
-    const stripsHtml = med.pack.strips.map(s => {
+    const stripsHtml = orderedStrips(med.pack.strips).map(s => {
       const orangeEnd = Math.min(med.pack.size, s.used + pending);
       let pills = '';
       for (let i = 0; i < med.pack.size; i++) {
@@ -609,7 +669,7 @@
       const remaining = med.pack.size - s.used;
       return `<div class="strip-box">
         <div class="strip-box-head">
-          <span class="strip-label">📍 ${s.label}${s.autoRenew ? ' <span style="font-size:10px;color:var(--blue)" title="Auto-renew">↻</span>' : ''}</span>
+          <span class="strip-label">${s.pinned ? '📌' : '📍'} ${s.label}${s.autoRenew ? ' <span style="font-size:10px;color:var(--blue)" title="Auto-renew">↻</span>' : ''}</span>
           <div class="strip-actions">
             <span class="strip-remaining">${remaining}/${med.pack.size}</span>
             <button class="strip-mini-btn" onclick="openEditStrip('${med.id}','${s.id}')" title="Edit">✎</button>
@@ -656,7 +716,9 @@
     const n = med.pack.strips.length + 1;
     const label = prompt('Strip label (e.g. Home, Work):', `Strip ${n}`);
     if (label === null) return;
-    med.pack.strips.push({ id: 'strip_' + Date.now(), label: label.trim() || `Strip ${n}`, used: 0 });
+    const newLabel = label.trim() || `Strip ${n}`;
+    med.pack.strips.push({ id: 'strip_' + Date.now(), label: newLabel, used: 0 });
+    logEvent(medId, `Opened strip "${newLabel}"`);
     save(); renderToday();
   }
 
@@ -664,16 +726,17 @@
     const med = meds.find(m => m.id === medId);
     if (!med || !med.pack) return;
     med.pack.onHand = Math.max(0, med.pack.onHand + delta);
+    logEvent(medId, `Strips on hand set to ${med.pack.onHand}`, 'inventory');
     save(); renderToday();
   }
 
   // ── STRIP PICK MODAL ───────────────────────────────────────────────────
   function openStripPick(med) {
     const pending = dosesPendingToday(med);
-    document.getElementById('strip-pick-list').innerHTML = med.pack.strips.map(s => {
+    document.getElementById('strip-pick-list').innerHTML = orderedStrips(med.pack.strips).map(s => {
       const remaining = med.pack.size - s.used;
       return `<button class="strip-pick-btn" onclick="pickStrip('${s.id}')">
-        <span>📍 ${s.label}</span>
+        <span>${s.pinned ? '📌' : '📍'} ${s.label}</span>
         <span style="font-size:12px;color:var(--text3);font-family:'DM Mono',monospace">${remaining}/${med.pack.size}</span>
       </button>`;
     }).join('');
@@ -698,10 +761,16 @@
     if (!strip) return;
     editStripCtx = { medId, stripId };
     editStripRenew = !!strip.autoRenew;
+    editStripPin = !!strip.pinned;
+    document.getElementById('edit-strip-pin').classList.toggle('on', editStripPin);
     document.getElementById('edit-strip-label').value = strip.label;
     document.getElementById('edit-strip-used').value = strip.used;
     document.getElementById('edit-strip-renew').classList.toggle('on', editStripRenew);
     document.getElementById('edit-strip-modal').classList.add('open');
+  }
+  function toggleStripPin() {
+    editStripPin = !editStripPin;
+    document.getElementById('edit-strip-pin').classList.toggle('on', editStripPin);
   }
   function toggleStripRenew() {
     editStripRenew = !editStripRenew;
@@ -715,14 +784,24 @@
     let used = parseInt(document.getElementById('edit-strip-used').value, 10);
     if (isNaN(used) || used < 0) used = 0;
     if (used > med.pack.size) used = med.pack.size;
-    strip.label = label || strip.label;
+    const changes = [];
+    const newLabel = label || strip.label;
+    if (newLabel !== strip.label) changes.push(`renamed "${strip.label}" → "${newLabel}"`);
+    if (used !== strip.used) changes.push(`"${newLabel}" used ${strip.used} → ${used}`);
+    if (editStripRenew !== !!strip.autoRenew) changes.push(`"${newLabel}" auto-renew ${editStripRenew ? 'on' : 'off'}`);
+    if (editStripPin !== !!strip.pinned) changes.push(`"${newLabel}" ${editStripPin ? 'pinned to top' : 'unpinned'}`);
+    strip.label = newLabel;
     strip.used = used;
     strip.autoRenew = editStripRenew;
+    strip.pinned = editStripPin;
+    if (changes.length) logEvent(editStripCtx.medId, 'Edited: ' + changes.join(', '));
     save(); renderToday(); closeEditStrip();
   }
   function deleteStripFromEdit() {
     if (!editStripCtx) return;
     const med = meds.find(m => m.id === editStripCtx.medId);
+    const gone = med.pack.strips.find(s => s.id === editStripCtx.stripId);
+    if (gone) logEvent(editStripCtx.medId, `Removed strip "${gone.label}" (${gone.used}/${med.pack.size} used)`);
     med.pack.strips = med.pack.strips.filter(s => s.id !== editStripCtx.stripId);
     save(); renderToday(); closeEditStrip();
   }
@@ -750,36 +829,68 @@
   function renderHistory() {
     const list = document.getElementById('hist-list');
     const days = Object.keys(history).sort().reverse();
+    const todayData = { v: 2, log: todayLog, events: todayEvents, snap: daySnapshot };
+    const blocks = [renderHistDay('Today', todayData, true)]
+      .concat(days.map(ds => {
+        const d = new Date(ds + 'T12:00:00');
+        return renderHistDay(d.toLocaleDateString('en-GB', { weekday:'long', day:'numeric', month:'short' }), history[ds], false);
+      }));
+    list.innerHTML = blocks.join('') + (days.length ? '' : `<div class="hist-empty" style="padding:20px">Earlier days appear here from tomorrow on.</div>`);
+  }
 
-    if (days.length === 0) {
-      list.innerHTML = `<div class="hist-empty">No history yet.<br>It builds up day by day.</div>`;
-      return;
-    }
-
-    list.innerHTML = days.map(dateStr => {
-      const log = history[dateStr];
-      const d = new Date(dateStr + 'T12:00:00');
-      const label = d.toLocaleDateString('en-US', { weekday:'long', month:'short', day:'numeric' });
-
-      const cards = meds.map(m => {
-        const doses = Array.from({length: m.doses}, (_, i) => {
-          const entry = log[`${m.id}_${i}`];
-          return entry
-            ? `<span class="hist-dose taken">${fmtTime(doseTsOf(entry))}</span>`
-            : `<span class="hist-dose missed">missed</span>`;
-        }).join('');
-        return `<div class="hist-card">
-          <div class="hist-med-name">${m.name}</div>
-          <div class="hist-doses">${doses}</div>
-        </div>`;
-      }).join('');
-
-      return `<div class="hist-day">
-        <div class="hist-day-label">${label}</div>
-        ${cards || '<div class="hist-empty" style="padding:10px 0;font-size:12px">No medications configured for this day</div>'}
+  function miniStrips(packSnap) {
+    return orderedStrips(packSnap.strips).map(st => {
+      let dots = '';
+      for (let i = 0; i < packSnap.size; i++) dots += `<span class="mini-dot ${i < st.used ? 'u' : 'r'}"></span>`;
+      return `<div class="mini-strip">
+        <span class="mini-label">${st.label}</span>
+        <span class="mini-dots">${dots}</span>
+        <span class="mini-count">${st.used}/${packSnap.size}</span>
       </div>`;
     }).join('');
   }
+
+  function renderHistDay(title, raw, isToday) {
+    // Old history entries are a plain dose log; new ones carry events + morning snapshot
+    const day = (raw && raw.v === 2) ? raw : { log: raw || {}, events: [], snap: null };
+    const log = day.log || {};
+    const events = day.events || [];
+
+    const cards = meds.map(m => {
+      const doses = Array.from({length: m.doses}, (_, i) => {
+        const entry = log[`${m.id}_${i}`];
+        if (!entry) return `<span class="hist-dose missed">${isToday ? 'not yet' : 'missed'}</span>`;
+        let txt = fmtTime(doseTsOf(entry));
+        if (typeof entry === 'object' && entry.label) txt += ` · ${entry.label} #${entry.pos}/${entry.size}`;
+        return `<span class="hist-dose taken">${txt}</span>`;
+      }).join('');
+
+      const packSnap = day.snap && day.snap[m.id];
+      const stripsHtml = (packSnap && packSnap.strips && packSnap.strips.length)
+        ? `<div class="hist-sub">Strips this morning</div>${miniStrips(packSnap)}` : '';
+
+      const medEvents = events.filter(e => e.med === m.id);
+      const eventsHtml = medEvents.length
+        ? `<div class="hist-sub">Changes</div>` + medEvents.map(e => `<div class="hist-event"><b>${fmtTime(e.ts)}</b> ${e.text}</div>`).join('')
+        : '';
+
+      return `<div class="hist-card">
+        <div class="hist-med-name">${m.name}</div>
+        <div class="hist-doses">${doses}</div>
+        ${stripsHtml}${eventsHtml}
+      </div>`;
+    }).join('');
+
+    const globalEvents = events.filter(e => !e.med)
+      .map(e => `<div class="hist-event"><b>${fmtTime(e.ts)}</b> ${e.text}</div>`).join('');
+
+    return `<div class="hist-day">
+      <div class="hist-day-label">${title}</div>
+      ${globalEvents ? `<div style="margin-bottom:6px">${globalEvents}</div>` : ''}
+      ${cards || '<div class="hist-empty" style="padding:10px 0;font-size:12px">No medications</div>'}
+    </div>`;
+  }
+
 
   load(); renderToday();
 
